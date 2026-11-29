@@ -1255,9 +1255,20 @@ mod tests {
             v.validate(&mut vs.dxil.clone()).unwrap();
         }
         host.pipeline(&vs, &ps).unwrap();
-        // The runtime checks the container hash: no hash or a wrong one is
-        // refused. (Recent runtimes also take sixteen 0x01 bytes, a bypass
-        // value; ours works with older ones too.)
+        // Windows' runtime checks the container hash: no hash or a wrong one
+        // is refused. (Recent runtimes also take sixteen 0x01 bytes, a
+        // bypass value; ours works with older ones too.) Under Wine
+        // (D3DMetal, vkd3d) the hash is not checked.
+        // SAFETY: plain export lookups in ntdll.dll, which is always loaded.
+        let wine = unsafe {
+            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        };
+        if wine {
+            eprintln!("under Wine: the container hash check is Windows' runtime's; not checked");
+            return;
+        }
         let mut wrong = ps.dxil[4..20].to_vec();
         wrong[0] ^= 1;
         for digest in [&[0u8; 16][..], &wrong] {
