@@ -3941,7 +3941,8 @@ impl<'a> Lower<'a> {
     /// first rounds it away. A zero passes unreduced (the sine of -0 is -0).
     /// The sine of a half turn and the cosine of a quarter turn are exactly
     /// +0 on the hardware, where the host's function of the rounded angle
-    /// gives about 1e-7. Infinities and NaN give NaN.
+    /// gives about 1e-7. Infinities and NaN give NaN, by the input's bits
+    /// (Apple's GPU compiler gives 0 there, and folds a compare with NaN).
     /// shortcut: below 2^-12 turns the hardware scales by a slightly
     /// different constant than 2π (a last-place difference).
     fn trig_turns(&mut self, x: V, cosine: bool) -> V {
@@ -3963,7 +3964,12 @@ impl<'a> Lower<'a> {
         let at = self.s.m.f32(at.to_bits());
         let size = self.unary(6, part);
         let exact = self.s.m.cmp(c, pred::OEQ, size, at);
-        self.s.m.select(c, exact, zero, r)
+        let r = self.s.m.select(c, exact, zero, r);
+        let bits = self.s.m.cast(c, Cast::Bitcast, x, self.s.t.i32);
+        let (abs, inf, nan) = (self.s.m.i32(0x7FFF_FFFF), self.s.m.i32(0x7F80_0000), self.s.m.f32(0x7FC0_0000));
+        let bits = self.s.m.bin(c, Bin::And, bits, abs);
+        let not_finite = self.s.m.cmp(c, pred::IUGE, bits, inf);
+        self.s.m.select(c, not_finite, nan, r)
     }
 
     /// The high dword of a 32 × 32-bit product.
