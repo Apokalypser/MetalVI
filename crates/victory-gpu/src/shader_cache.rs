@@ -149,8 +149,9 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
-        Ok(encode(&shader))
+        let container = &input[32..];
+        let shader = (self.translate)(container).map_err(anyhow::Error::msg)?;
+        Ok(encode(&shader, &console_hash(container)))
     }
 }
 
@@ -187,6 +188,14 @@ fn cached(
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
+
+/// The console container's name as the pipelines know it (`Shader::hash`:
+/// the first 8 bytes of its BLAKE3), kept at the end of an entry so that
+/// `warm --metal`, which reads entries alone, can leave out the shaders the
+/// Metal backend never converts (`metal::msc_known_crash`).
+fn console_hash(container: &[u8]) -> [u8; 8] {
+    blake3::hash(container).as_bytes()[..8].try_into().expect("8 of 32 bytes")
+}
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -222,8 +231,9 @@ fn root_type(code: u32) -> RootType {
     }
 }
 
-/// Little-endian words and length-prefixed lists.
-fn encode(s: &HostShader) -> Vec<u8> {
+/// Little-endian words and length-prefixed lists; last, the console
+/// container's hash ([`console_hash`]).
+pub(crate) fn encode(s: &HostShader, console: &[u8]) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
     let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
@@ -277,10 +287,18 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    word(&mut out, console.len() as u32);
+    out.extend(console);
     out
 }
 
 pub fn decode(bytes: &[u8]) -> Option<HostShader> {
+    decode_entry(bytes).map(|(shader, _)| shader)
+}
+
+/// An entry's translation and its console container's hash, in hex as
+/// `Shader::hash` has it.
+pub fn decode_entry(bytes: &[u8]) -> Option<(HostShader, String)> {
     struct Reader<'a>(&'a [u8]);
     impl<'a> Reader<'a> {
         fn take(&mut self, n: usize) -> Option<&'a [u8]> {
@@ -345,17 +363,21 @@ pub fn decode(bytes: &[u8]) -> Option<HostShader> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
-    r.0.is_empty().then_some(HostShader {
-        stage,
-        dxil,
-        user_data,
-        samplers,
-        static_samplers,
-        root_cbvs,
-        root_srvs,
-        root_uavs,
-        root_indexed_views,
-    })
+    let console = r.list()?.iter().map(|b| format!("{b:02x}")).collect();
+    r.0.is_empty().then_some((
+        HostShader {
+            stage,
+            dxil,
+            user_data,
+            samplers,
+            static_samplers,
+            root_cbvs,
+            root_srvs,
+            root_uavs,
+            root_indexed_views,
+        },
+        console,
+    ))
 }
 
 #[cfg(test)]
@@ -407,6 +429,13 @@ mod tests {
         assert_eq!(cached(&cache, &build, container, translate), Ok(shader()));
         assert_eq!(runs.load(Ordering::Relaxed), 1, "the second came from disk");
 
+        // The entry names its console container as the pipelines do.
+        let hash = &blake3::hash(container).to_hex()[..16];
+        let entries = walk(dir.path());
+        assert_eq!(entries.len(), 1);
+        let (_, console) = decode_entry(&std::fs::read(&entries[0]).unwrap()).unwrap();
+        assert_eq!(console, hash);
+
         // Another build translates again.
         assert_eq!(cached(&cache, &[8; 32], container, translate), Ok(shader()));
         assert_eq!(runs.load(Ordering::Relaxed), 2);
@@ -439,8 +468,9 @@ mod tests {
 
     #[test]
     fn entries_round_trip_and_reject_damage() {
-        let bytes = encode(&shader());
+        let bytes = encode(&shader(), &[0xab, 0x01]);
         assert_eq!(decode(&bytes), Some(shader()));
+        assert_eq!(decode_entry(&bytes), Some((shader(), "ab01".to_owned())));
         assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
         assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
         assert_eq!(decode(b"VSH0"), None);

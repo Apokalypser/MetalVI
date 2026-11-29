@@ -17,7 +17,7 @@ use victory_metal::msc::{Converted, Stage, convert};
 use victory_shader::HwStage;
 use victory_shader::emit::HostShader;
 
-use super::metal::{cached_usable, convert_cached, msc_cache_path, root_params, static_samplers};
+use super::metal::{cached_usable, convert_cached, msc_cache_path, msc_known_crash, root_params, static_samplers};
 
 /// Shader stages that the Metal backend caches as `.vmsc` files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -112,6 +112,9 @@ pub struct WarmReport {
     pub decode_failed: usize,
     pub unsupported_stage: usize,
     pub duplicate_keys: usize,
+    /// Compute shaders the Metal backend never converts because Metal
+    /// Shader Converter crashes on them (`metal::msc_known_crash`).
+    pub known_crashes: usize,
     pub stages: BTreeMap<&'static str, StageCounts>,
     pub failures: BTreeMap<String, (usize, String)>,
     pub output_files: usize,
@@ -260,6 +263,7 @@ pub fn warm_shader_cache(shader_cache_dir: &Path, opts: WarmOptions) -> anyhow::
     let decode_failed = AtomicUsize::new(0);
     let unsupported_stage = AtomicUsize::new(0);
     let duplicate_keys = AtomicUsize::new(0);
+    let known_crashes = AtomicUsize::new(0);
 
     let seen: Mutex<HashSet<PathBuf>> = Mutex::new(HashSet::new());
     let sample_paths: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
@@ -275,6 +279,7 @@ pub fn warm_shader_cache(shader_cache_dir: &Path, opts: WarmOptions) -> anyhow::
             let decode_failed = &decode_failed;
             let unsupported_stage = &unsupported_stage;
             let duplicate_keys = &duplicate_keys;
+            let known_crashes = &known_crashes;
             let seen = &seen;
             let sample_paths = &sample_paths;
             let failures = &failures;
@@ -300,7 +305,7 @@ pub fn warm_shader_cache(shader_cache_dir: &Path, opts: WarmOptions) -> anyhow::
                         decode_failed.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
-                    let Some(host) = crate::shader_cache::decode(&bytes) else {
+                    let Some((host, console)) = crate::shader_cache::decode_entry(&bytes) else {
                         decode_failed.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
@@ -308,6 +313,14 @@ pub fn warm_shader_cache(shader_cache_dir: &Path, opts: WarmOptions) -> anyhow::
                         unsupported_stage.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
+                    // As `MetalBackend::make_compute`: a crash inside MSC can
+                    // end the process, and under Wine a worker that crashes
+                    // in it can leave LLVM's timer lock held, so that every
+                    // other worker then waits on it for ever.
+                    if stage == WarmStage::Compute && msc_known_crash(&console).is_some() {
+                        known_crashes.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     let Some(path) = stage.cache_path(&host) else {
                         continue;
                     };
@@ -397,6 +410,7 @@ pub fn warm_shader_cache(shader_cache_dir: &Path, opts: WarmOptions) -> anyhow::
         decode_failed: decode_failed.into_inner(),
         unsupported_stage: unsupported_stage.into_inner(),
         duplicate_keys: duplicate_keys.into_inner(),
+        known_crashes: known_crashes.into_inner(),
         stages: stage_counts.into_inner().unwrap_or_else(|e| e.into_inner()),
         failures: failures.into_inner().unwrap_or_else(|e| e.into_inner()),
         output_files,
@@ -623,6 +637,34 @@ mod tests {
         std::fs::write(&path, b"VMSC0001 broken").unwrap();
         assert!(!already_cached(WarmStage::Vertex, &path));
         assert!(!already_cached(WarmStage::Compute, &dir.path().join("missing.vmsc")));
+    }
+
+    /// The compute shaders MSC crashes on are left out by their console
+    /// hash, as the game leaves them out: under Wine one crashing worker
+    /// could leave LLVM's timer lock held and every other worker waiting.
+    #[test]
+    fn known_converter_crashes_are_left_out() {
+        victory_metal::require_metal!();
+        let _guard = ENV_LOCK.lock().unwrap();
+        let metal = tempfile::tempdir().unwrap();
+        if std::env::var_os("VICTORY_METAL_CACHE").is_none() {
+            // SAFETY: serialized by ENV_LOCK in unit tests.
+            unsafe { std::env::set_var("VICTORY_METAL_CACHE", metal.path()) };
+        }
+        let shaders = tempfile::tempdir().unwrap();
+        let entry = |name: &str, console: &[u8]| {
+            let bytes = crate::shader_cache::encode(&dummy_host(HwStage::Cs, b"not DXIL"), console);
+            std::fs::write(shaders.path().join(name), bytes).unwrap();
+        };
+        // 926c46bab3b86bd6 and a10179ab7eda0dc3 (`metal::MSC_KNOWN_CRASHES`).
+        entry("a", &[0x92, 0x6c, 0x46, 0xba, 0xb3, 0xb8, 0x6b, 0xd6]);
+        entry("b", &[0xa1, 0x01, 0x79, 0xab, 0x7e, 0xda, 0x0d, 0xc3]);
+        // Any other is offered to the converter (and fails: no DXIL).
+        entry("c", &[1, 2, 3, 4, 5, 6, 7, 8]);
+        let opts = WarmOptions { jobs: 2, verify_sample: 0, progress_every: 0, ..Default::default() };
+        let report = warm_shader_cache(shaders.path(), opts).unwrap();
+        assert_eq!(report.known_crashes, 2);
+        assert_eq!(report.total_eligible(), 1, "{report:?}");
     }
 
     #[test]

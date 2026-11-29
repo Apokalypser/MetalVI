@@ -424,8 +424,12 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool, metal: bo
         match victory_hle::modules::d3d12x::warm_metal(&shader_cache_dir, threads) {
             Ok(summary) if summary.available => {
                 println!(
-                    "warm-metal   {} converted, {} cached, {} failed; {} .vmsc files",
-                    summary.converted, summary.already_cached, summary.failed, summary.output_files
+                    "warm-metal   {} converted, {} cached, {} failed, {} known MSC crashes left out; {} .vmsc files",
+                    summary.converted,
+                    summary.already_cached,
+                    summary.failed,
+                    summary.known_crashes,
+                    summary.output_files
                 );
             }
             Ok(_) => {
