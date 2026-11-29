@@ -234,8 +234,26 @@ pub(crate) fn pending_waits() -> Vec<(usize, u64)> {
 /// caller holds a reference for the whole call: the title may see the value
 /// (and release its own) before this returns.
 pub(crate) fn set(this: This, value: u64) {
+    store(this, value, false);
+}
+
+/// A queue's signal reached (`metal_exec`'s `fence_reached`): the fence
+/// moves up to `value`, never down. Each queue's completions come on a
+/// thread of its own, so a signal that follows another queue's (a later
+/// value, behind a GPU wait for the earlier one) can be reported first,
+/// and storing the earlier value after it put the fence back: the title
+/// then waited for a value it had already reached. A CPU `Signal`
+/// ([`signal`]) stores what it is given, as on the console. The caller
+/// holds a reference, as for [`set`].
+pub(crate) fn reach(this: This, value: u64) {
+    store(this, value, true);
+}
+
+fn store(this: This, value: u64, up: bool) {
     let fence = fence(this);
+    // Under the waiters' lock: a `reach` and a `set` do not interleave.
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    let value = if up { value.max(fence.value.load(Ordering::Acquire)) } else { value };
     fence.value.store(value, Ordering::Release);
         WAITS.lock().unwrap_or_else(|e| e.into_inner()).retain_mut(|w| {
         if w.fence != this as usize {
@@ -428,6 +446,22 @@ pub(crate) mod tests {
         assert_eq!(b_watched.destroyed(), None, "a's destruction is not b's");
         assert_eq!(title_release(b), 0);
         assert_eq!(b_watched.destroyed(), Some(0));
+    }
+
+    /// Two queues' signals of one fence reported out of order (the later
+    /// queue's completion thread first): the fence stays at the later
+    /// value. A CPU signal still sets it lower.
+    #[test]
+    fn queue_signals_reported_out_of_order_do_not_move_a_fence_back() {
+        let (f, _) = new_fence(0);
+        reach(f, 2);
+        reach(f, 1);
+        assert_eq!(completed(f), 2, "the earlier queue's signal, told last");
+        reach(f, 3);
+        assert_eq!(completed(f), 3);
+        set(f, 1);
+        assert_eq!(completed(f), 1, "a CPU signal stores what it is given");
+        assert_eq!(title_release(f), 0);
     }
 
     #[cfg(windows)]

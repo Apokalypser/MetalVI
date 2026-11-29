@@ -86,8 +86,9 @@ fn timeline() -> Option<&'static Timeline> {
                     tracing::error!(%reason, "Metal safety stop: execution timeline");
                 }),
                 // The fence is alive: the segment that signals it keeps a
-                // reference until after this (`signal`).
-                fence_reached: Box::new(|fence, value| crate::fence::set(fence as This, value)),
+                // reference until after this (`signal`). Up only: queues
+                // report on threads of their own (`fence::reach`).
+                fence_reached: Box::new(|fence, value| crate::fence::reach(fence as This, value)),
                 // What `run_batch` does before encoding: pending remaps and
                 // uploads, then residency.
                 prepare: Box::new(|| {
