@@ -143,6 +143,7 @@ fn run() -> anyhow::Result<bool> {
     println!("decode failed      : {}", report.decode_failed);
     println!("unsupported stage  : {}", report.unsupported_stage);
     println!("duplicate keys     : {}", report.duplicate_keys);
+    println!("known MSC crashes  : {} (not converted)", report.known_crashes);
     println!("eligible shaders   : {}", report.total_eligible());
     println!("converted new      : {}", report.total_converted());
     println!("already cached     : {}", report.total_already_cached());

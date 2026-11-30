@@ -63,6 +63,7 @@ pub struct MetalWarmSummary {
     pub converted: usize,
     pub already_cached: usize,
     pub failed: usize,
+    pub known_crashes: usize,
     pub output_files: usize,
 }
 
@@ -88,6 +89,7 @@ pub fn warm_metal(shader_dir: &std::path::Path, jobs: usize) -> Result<MetalWarm
         converted: report.total_converted(),
         already_cached: report.total_already_cached(),
         failed: report.total_failed(),
+        known_crashes: report.known_crashes,
         output_files: report.output_files,
     })
 }
