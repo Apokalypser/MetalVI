@@ -3125,6 +3125,10 @@ mod msc_check_tests;
 mod rt_builder_tests;
 
 #[cfg(test)]
+#[path = "metal_valu_tests.rs"]
+mod valu_tests;
+
+#[cfg(test)]
 #[path = "metal_archive_tests.rs"]
 mod archive_tests;
 
