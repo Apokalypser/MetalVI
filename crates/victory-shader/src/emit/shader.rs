@@ -172,6 +172,8 @@ pub(crate) mod flags {
     pub const DOUBLES: u64 = 1 << 2;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
+    /// More than eight unordered views.
+    pub const UAVS_64: u64 = 1 << 15;
     /// Unordered views in a vertex, geometry or mesh program.
     pub const UAVS_EVERY_STAGE: u64 = 1 << 16;
     pub const WAVE_OPS: u64 = 1 << 19;
@@ -597,6 +599,12 @@ impl Shader {
         if needs_graphics_uav_flag(self.root_uavs.len(), self.pixel, self.threads.is_some(), self.mesh.is_some(), self.geometry.is_some()) {
             self.flags |= flags::UAVS_EVERY_STAGE;
         }
+        // More than eight declared (a compute program with eight of its own
+        // and the stop word's, `SLOT_DIAG`, that its loops poll): DXIL's
+        // validator wants the flag ("Flags must match usage").
+        if needs_64_uavs(self.root_uavs.len()) {
+            self.flags |= flags::UAVS_64;
+        }
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -922,6 +930,9 @@ impl Shader {
         if self.flags & flags::UAVS_EVERY_STAGE != 0 {
             features |= 0x4;
         }
+        if self.flags & flags::UAVS_64 != 0 {
+            features |= 0x8;
+        }
         if self.flags & flags::STENCIL_REF != 0 {
             features |= 0x200;
         }
@@ -1030,6 +1041,12 @@ impl Shader {
     }
 }
 
+/// D3D_SHADER_FEATURE_64_UAVS: more than the eight unordered views of
+/// Direct3D 11.0.
+fn needs_64_uavs(uavs: usize) -> bool {
+    uavs > 8
+}
+
 fn needs_graphics_uav_flag(uavs: usize, pixel: bool, threads: bool, mesh: bool, geometry: bool) -> bool {
     let compute = threads && !mesh && !geometry;
     uavs != 0 && !pixel && !compute
@@ -1047,5 +1064,11 @@ mod uav_feature_tests {
         assert!(!needs_graphics_uav_flag(1, false, true, false, false));
         assert!(!needs_graphics_uav_flag(1, true, false, false, false));
         assert!(!needs_graphics_uav_flag(0, false, false, false, false));
+    }
+
+    #[test]
+    fn more_than_eight_uavs_require_the_64_uavs_feature() {
+        assert!(!needs_64_uavs(8));
+        assert!(needs_64_uavs(9));
     }
 }
